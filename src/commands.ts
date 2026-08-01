@@ -9,7 +9,7 @@ import { openTerminalForSession, findTerminalForSession, metaIconAndColor, sessi
 import { currentWorkspace, hashPath, sessionName as buildSessionName, parseSessionName } from './workspace-id';
 import { SessionTreeItem, SubagentTreeItem, GroupTreeItem, WorkspaceTreeItem } from './sidebar/items';
 import { refreshSidebar, collapseAllSessions, revealSessionInSidebar } from './sidebar/tree-provider';
-import { SessionInfo } from './types';
+import { SessionInfo, PaneAgentRef } from './types';
 import { humanAge, sleep } from './util';
 import { maybeOfferRestore } from './restore';
 import { notify } from './notifications';
@@ -21,6 +21,7 @@ import { scanArchive, ArchivedSession, classifyForCleanup, softDeleteSession } f
 import { AgentRegistry } from './agents/registry';
 import { isYolo, setYolo } from './agents/launch-flags';
 import type { AgentProvider, AgentId } from './agents/types';
+import { saveTopology, wakeTopology } from './tspark-bridge';
 
 /** Delay between opening the attached terminal and sending `claude --resume`,
  *  giving the shell time to finish rc/zshrc init. Heavy zsh setups (oh-my-zsh,
@@ -248,7 +249,7 @@ export function registerCommands(
     vscode.commands.registerCommand(COMMAND.switchToYolo, (item?: SessionTreeItem | vscode.Terminal) => cmdSwitchYolo(index, registry, claudeTracker, true, item)),
     vscode.commands.registerCommand(COMMAND.switchToNormal, (item?: SessionTreeItem | vscode.Terminal) => cmdSwitchYolo(index, registry, claudeTracker, false, item)),
     vscode.commands.registerCommand(COMMAND.toggleYolo, (item?: SessionTreeItem | vscode.Terminal) => cmdSwitchYolo(index, registry, claudeTracker, undefined, item)),
-    vscode.commands.registerCommand(COMMAND.stop, (item?: SessionTreeItem | vscode.Terminal) => cmdStop(index, claudeTracker, item)),
+    vscode.commands.registerCommand(COMMAND.stop, (item?: SessionTreeItem | vscode.Terminal) => cmdStop(index, registry, claudeTracker, item)),
     vscode.commands.registerCommand(COMMAND.forkConversation, (item?: SessionTreeItem) => cmdForkConversation(index, registry, claudeTracker, item)),
     vscode.commands.registerCommand(COMMAND.unlinkBranch, (item?: SessionTreeItem) => cmdUnlinkBranch(index, item)),
     vscode.commands.registerCommand(COMMAND.start, (item?: SessionTreeItem) => cmdStart(index, registry, claudeTracker, item)),
@@ -1264,6 +1265,7 @@ async function cmdUnlinkBranch(index: SessionIndex, item?: SessionTreeItem): Pro
 
 async function cmdStop(
   index: SessionIndex,
+  registry: AgentRegistry,
   claudeTracker: ClaudeTracker,
   item?: SessionTreeItem | vscode.Terminal,
 ): Promise<void> {
@@ -1306,7 +1308,42 @@ async function cmdStop(
   }
 
   try {
+    // Stop now means park: save the entire tmux topology, but only after every
+    // non-shell pane is tied to an exact native conversation id. If one pane is
+    // unknown, fail closed and leave the live session untouched.
+    const panes = await tmux.listPaneRuntime(tmuxPath, name);
+    const known = index.getPaneAgents(parsed.hash, name);
+    const activePaneAgents: PaneAgentRef[] = [];
+    const seenConversations = new Set<string>();
+    for (const pane of panes) {
+      if (tmux.isShellCommand(pane.currentCommand)) continue;
+      const ref = known.find(candidate =>
+        candidate.windowIndex === pane.windowIndex
+        && candidate.paneIndex === pane.paneIndex
+        && (!candidate.tmuxPane || candidate.tmuxPane === pane.tmuxPane),
+      );
+      if (!ref) {
+        throw new Error(
+          `pane ${pane.windowIndex}.${pane.paneIndex} is running ${pane.currentCommand || 'a process'}, `
+          + 'but its exact conversation is not captured yet. Send one prompt in that pane, then Stop again.',
+        );
+      }
+      const provider = registry.getProvider(ref.agent);
+      if (!provider || !provider.isValidSessionId(ref.id)) {
+        throw new Error(`pane ${pane.windowIndex}.${pane.paneIndex} has an invalid saved conversation id`);
+      }
+      const identity = `${ref.agent}:${ref.id}`;
+      if (seenConversations.has(identity)) {
+        throw new Error(`the same ${ref.agent} conversation is assigned to more than one pane`);
+      }
+      seenConversations.add(identity);
+      activePaneAgents.push({ ...ref, tmuxPane: pane.tmuxPane });
+    }
+
+    await saveTopology(name, tmuxPath, cfg.sessionPrefix);
+    index.setParkedTopology(parsed.hash, name, activePaneAgents);
     await tmux.killSession(tmuxPath, name);
+    if (await tmux.hasSession(tmuxPath, name)) throw new Error('tmux did not stop the session');
     const dead = findTerminalForSession(name);
     if (dead) await disposeAndWait(dead, 500);
     index.setSessionStopped(parsed.hash, name, true);
@@ -1359,6 +1396,64 @@ async function cmdStart(
   // Resolve cwd the same way cmdRestart does.
   let startCwd = meta?.folderPath || '';
   if (!startCwd) startCwd = ws.path;
+
+  // Sessions parked by the new Stop path carry a real topology snapshot and
+  // exact per-pane identities. Restore shells first, then resume each agent in
+  // its original pane. Legacy stopped sessions keep the one-pane path below.
+  if (meta?.topologySavedAt) {
+    try {
+      const alreadyLive = await tmux.hasSession(tmuxPath, name);
+      if (!alreadyLive) {
+        await wakeTopology(name, tmuxPath, cfg.sessionPrefix);
+        index.syncFromDisk();
+      } else {
+        // Defensive recovery for an external restore that left index.json stale.
+        index.setSessionStopped(parsed.hash, name, false);
+      }
+
+      await openTerminalForSession(name, startCwd, index, true);
+      if (!alreadyLive) {
+        await sleep(SHELL_INIT_DELAY_MS);
+        const failures: string[] = [];
+        for (const ref of index.getPaneAgents(parsed.hash, name)) {
+          const provider = registry.getProvider(ref.agent);
+          if (!provider || !provider.isValidSessionId(ref.id)) {
+            failures.push(`${ref.windowIndex}.${ref.paneIndex}: invalid ${ref.agent} conversation`);
+            continue;
+          }
+          try {
+            claudeTracker.reserveResume(ref.id, name);
+            await tmux.sendTextToPane(
+              tmuxPath,
+              name,
+              ref.windowIndex,
+              ref.paneIndex,
+              buildResumeCommand(
+                provider,
+                ref.id,
+                ref.transcriptPath,
+                ref.cwd || startCwd,
+                index.getResumeFlags(parsed.hash, name, ref.agent),
+              ),
+            );
+          } catch (error) {
+            failures.push(`${ref.windowIndex}.${ref.paneIndex}: ${String(error).slice(0, 100)}`);
+          }
+        }
+        if (failures.length > 0) {
+          vscode.window.showErrorMessage(
+            `Session started, but these panes stayed at a shell: ${failures.join('; ')}`,
+          );
+        }
+      }
+      refreshSidebar();
+    } catch (e) {
+      index.syncFromDisk();
+      refreshSidebar();
+      vscode.window.showErrorMessage(`Start failed: ${String(e).slice(0, 240)}`);
+    }
+    return;
+  }
 
   // Claude session id: prefer the live map (current ownership). If empty,
   // fall back to the historical mapping in the index — set on every hook
@@ -2653,4 +2748,3 @@ async function cmdSetColor(index: SessionIndex, item?: SessionTreeItem): Promise
     `Color ${pick.colorId ? `set to "${pick.colorId}"` : 'cleared'}. Will apply on next attach/create.`,
   );
 }
-

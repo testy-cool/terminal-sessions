@@ -17,6 +17,9 @@ LOG="$HOME/.terminal-sessions/agent-events.log"
 mkdir -p "$(dirname "$LOG")" 2>/dev/null
 
 TMUX_SESSION=""
+TMUX_PANE_ID="${TMUX_PANE:-}"
+TMUX_WINDOW_INDEX=""
+TMUX_PANE_INDEX=""
 if [ -n "${TMUX:-}" ] && command -v tmux >/dev/null 2>&1; then
   # Pin the lookup to OUR pane ($TMUX_PANE, inherited from the agent process).
   # Without -t, tmux resolves the "current" session — which, while this pane is
@@ -26,7 +29,8 @@ if [ -n "${TMUX:-}" ] && command -v tmux >/dev/null 2>&1; then
   # out and we report NO tmux session instead of a wrong one (the tracker
   # drops tmux-less events).
   if [ -n "${TMUX_PANE:-}" ]; then
-    TMUX_SESSION=$(tmux display -t "$TMUX_PANE" -p '#{session_name}' 2>/dev/null || echo "")
+    TMUX_CONTEXT=$(tmux display -t "$TMUX_PANE" -p '#{session_name}|#{window_index}|#{pane_index}' 2>/dev/null || echo "")
+    IFS='|' read -r TMUX_SESSION TMUX_WINDOW_INDEX TMUX_PANE_INDEX <<< "$TMUX_CONTEXT"
   else
     TMUX_SESSION=$(tmux display -p '#{session_name}' 2>/dev/null || echo "")
   fi
@@ -38,7 +42,9 @@ if [ ! -t 0 ]; then
 fi
 
 if command -v python3 >/dev/null 2>&1; then
-  AGENT="$AGENT" EVENT="$EVENT" TMUX_SESSION="$TMUX_SESSION" CWD_FALLBACK="${PWD:-}" \
+  AGENT="$AGENT" EVENT="$EVENT" TMUX_SESSION="$TMUX_SESSION" \
+    TMUX_PANE_ID="$TMUX_PANE_ID" TMUX_WINDOW_INDEX="$TMUX_WINDOW_INDEX" \
+    TMUX_PANE_INDEX="$TMUX_PANE_INDEX" CWD_FALLBACK="${PWD:-}" \
     python3 -c '
 import sys, json, time, os
 raw = sys.stdin.read()
@@ -95,6 +101,16 @@ out = {
     "message": str(message)[:300],
 }
 
+tmux_pane = os.environ.get("TMUX_PANE_ID", "")
+window_index = os.environ.get("TMUX_WINDOW_INDEX", "")
+pane_index = os.environ.get("TMUX_PANE_INDEX", "")
+if tmux_pane:
+    out["tmuxPane"] = tmux_pane
+if window_index.isdigit():
+    out["windowIndex"] = int(window_index)
+if pane_index.isdigit():
+    out["paneIndex"] = int(pane_index)
+
 # Only present for teammates/subagents — keep lead-session lines unchanged.
 if agent_id:
     out["agentId"] = str(agent_id)
@@ -125,10 +141,12 @@ else
   esc_agent=${AGENT//\\/\\\\}; esc_agent=${esc_agent//\"/\\\"}
   esc_event=${EVENT//\\/\\\\}; esc_event=${esc_event//\"/\\\"}
   esc_tmux=${TMUX_SESSION//\\/\\\\}; esc_tmux=${esc_tmux//\"/\\\"}
+  esc_pane=${TMUX_PANE_ID//\\/\\\\}; esc_pane=${esc_pane//\"/\\\"}
   esc_cwd=${PWD:-}; esc_cwd=${esc_cwd//\\/\\\\}; esc_cwd=${esc_cwd//\"/\\\"}
   {
-    printf '{"agent":"%s","event":"%s","ts":%d,"sessionId":"","tmuxSession":"%s","cwd":"%s","transcriptPath":"","toolName":"","toolInput":"","message":""}\n' \
-      "$esc_agent" "$esc_event" "$(date +%s)" "$esc_tmux" "$esc_cwd"
+    printf '{"agent":"%s","event":"%s","ts":%d,"sessionId":"","tmuxSession":"%s","tmuxPane":"%s","windowIndex":%s,"paneIndex":%s,"cwd":"%s","transcriptPath":"","toolName":"","toolInput":"","message":""}\n' \
+      "$esc_agent" "$esc_event" "$(date +%s)" "$esc_tmux" "$esc_pane" \
+      "${TMUX_WINDOW_INDEX:-0}" "${TMUX_PANE_INDEX:-0}" "$esc_cwd"
   } >> "$LOG" 2>/dev/null
 fi
 

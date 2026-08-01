@@ -8,6 +8,19 @@ export interface AgentSessionRef {
   ts: number;
 }
 
+/** Exact AI conversation bound to one tmux pane. This is the identity layer
+ *  paired with the saved tmux topology when Stop parks a split session. */
+export interface PaneAgentRef {
+  agent: AgentId;
+  id: string;
+  windowIndex: number;
+  paneIndex: number;
+  cwd: string;
+  transcriptPath?: string;
+  tmuxPane?: string;
+  ts: number;
+}
+
 export interface SessionInfo {
   name: string;
   workspaceHash: string;
@@ -145,6 +158,13 @@ export interface SessionLabel {
   // see the live process; ephemeral path flags (claude-pick's temp --mcp-config)
   // are filtered out at relaunch time, not here.
   resumeFlags?: Partial<Record<AgentId, string[]>>;
+  // Exact per-pane conversations captured by agent hooks. Stop filters this to
+  // the panes that are actually running agents; Start resumes each id back into
+  // its original window/pane after restoring the saved topology.
+  paneAgents?: PaneAgentRef[];
+  // Timestamp of the latest topology snapshot created by sidebar Stop. Its
+  // presence selects the split-pane wake path instead of legacy one-pane Start.
+  topologySavedAt?: string;
   // When set, this session lives inside the named group at workspace level.
   // Cleared (or undefined) means the session sits at the workspace root,
   // siblings with the groups, ordered by sortOrder among them.

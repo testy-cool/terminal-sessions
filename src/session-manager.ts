@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { WorkspaceIndex, WorkspaceEntry, SessionInfo, SessionLabel, GroupLabel, BranchSet } from './types';
+import { WorkspaceIndex, WorkspaceEntry, SessionInfo, SessionLabel, GroupLabel, BranchSet, PaneAgentRef } from './types';
 import type { AgentId } from './agents/types';
 import { isForkableAgent, yoloFlagsFor, yoloSpecFor } from './agents/registry';
 import * as tmux from './tmux';
@@ -204,6 +204,60 @@ export class SessionIndex {
     if (!ws?.sessions[sessionName]) return;
     if (stopped) ws.sessions[sessionName].stopped = true;
     else delete ws.sessions[sessionName].stopped;
+    this.save();
+  }
+
+  /** Remember the latest exact conversation seen in one tmux pane. Hook events
+   *  are repetitive, so an unchanged binding does not rewrite index.json. */
+  recordPaneAgent(hash: string, sessionName: string, ref: PaneAgentRef): void {
+    this.reloadIfChanged();
+    const ws = this.data.workspaces[hash];
+    const session = ws?.sessions[sessionName];
+    if (!ws || !session) return;
+
+    const current = session.paneAgents ?? [];
+    const previous = current.find(p =>
+      p.windowIndex === ref.windowIndex && p.paneIndex === ref.paneIndex,
+    );
+    if (previous
+      && previous.agent === ref.agent
+      && previous.id === ref.id
+      && previous.cwd === ref.cwd
+      && previous.transcriptPath === ref.transcriptPath
+      && previous.tmuxPane === ref.tmuxPane) return;
+
+    // One native conversation may belong to only one pane. Remove stale copies
+    // before writing the new coordinate, including copies in another workspace.
+    for (const workspace of Object.values(this.data.workspaces)) {
+      for (const label of Object.values(workspace.sessions)) {
+        if (!label.paneAgents) continue;
+        const filtered = label.paneAgents.filter(p => !(p.agent === ref.agent && p.id === ref.id));
+        if (filtered.length !== label.paneAgents.length) label.paneAgents = filtered;
+      }
+    }
+    session.paneAgents = [
+      ...current.filter(p =>
+        !(p.windowIndex === ref.windowIndex && p.paneIndex === ref.paneIndex)
+        && !(p.agent === ref.agent && p.id === ref.id),
+      ),
+      ref,
+    ].sort((a, b) => a.windowIndex - b.windowIndex || a.paneIndex - b.paneIndex);
+    this.save();
+  }
+
+  getPaneAgents(hash: string, sessionName: string): PaneAgentRef[] {
+    return [...(this.data.workspaces[hash]?.sessions[sessionName]?.paneAgents ?? [])];
+  }
+
+  /** Freeze the exact active-pane bindings alongside a freshly saved topology. */
+  setParkedTopology(hash: string, sessionName: string, refs: PaneAgentRef[]): void {
+    this.reloadIfChanged();
+    const session = this.data.workspaces[hash]?.sessions[sessionName];
+    if (!session) return;
+    session.paneAgents = [...refs].sort(
+      (a, b) => a.windowIndex - b.windowIndex || a.paneIndex - b.paneIndex,
+    );
+    session.topologySavedAt = new Date().toISOString();
     this.save();
   }
 

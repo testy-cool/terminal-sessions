@@ -72,6 +72,10 @@ interface ClaudeEvent {
   ts: number;
   sessionId: string;
   tmuxSession: string;
+  /** Exact pane identity captured from TMUX_PANE by the unified hook. */
+  tmuxPane?: string;
+  windowIndex?: number;
+  paneIndex?: number;
   cwd: string;
   transcriptPath?: string;
   toolName?: string;
@@ -886,6 +890,19 @@ export class ClaudeTracker {
           const parsed = parseSessionName(e.tmuxSession, cfgPrefix);
           if (parsed) {
             this.index.recordAgentSession(parsed.hash, e.tmuxSession, agent, e.sessionId);
+            if (Number.isInteger(e.windowIndex) && (e.windowIndex as number) >= 0
+              && Number.isInteger(e.paneIndex) && (e.paneIndex as number) >= 0) {
+              this.index.recordPaneAgent(parsed.hash, e.tmuxSession, {
+                agent,
+                id: e.sessionId,
+                windowIndex: e.windowIndex as number,
+                paneIndex: e.paneIndex as number,
+                cwd: e.cwd || '',
+                transcriptPath: tp || undefined,
+                tmuxPane: e.tmuxPane || undefined,
+                ts: tsMs,
+              });
+            }
             // Backfill folderPath the first time we see a cwd for this tmux —
             // sticky once set, so a later `cd` inside the session doesn't
             // overwrite the original creation directory.

@@ -577,6 +577,50 @@ export async function panePids(tmux: string, session: string): Promise<number[]>
   }
 }
 
+export interface PaneRuntime {
+  windowIndex: number;
+  paneIndex: number;
+  tmuxPane: string;
+  currentCommand: string;
+}
+
+/** Foreground command and stable coordinates for every pane in every window. */
+export async function listPaneRuntime(tmux: string, session: string): Promise<PaneRuntime[]> {
+  const { stdout } = await execFileP(tmux, [
+    'list-panes', '-t', `=${session}`, '-s', '-F',
+    '#{window_index}\t#{pane_index}\t#{pane_id}\t#{pane_current_command}',
+  ]);
+  const rows: PaneRuntime[] = [];
+  for (const line of stdout.split('\n')) {
+    if (!line) continue;
+    const [windowRaw, paneRaw, tmuxPane, ...commandParts] = line.split('\t');
+    const windowIndex = Number(windowRaw);
+    const paneIndex = Number(paneRaw);
+    if (!Number.isInteger(windowIndex) || windowIndex < 0
+      || !Number.isInteger(paneIndex) || paneIndex < 0) continue;
+    rows.push({ windowIndex, paneIndex, tmuxPane, currentCommand: commandParts.join('\t').trim() });
+  }
+  return rows;
+}
+
+/** Type one command into an exact restored pane, then press Enter. Both calls
+ *  use argv and tmux literal mode, so command text is never parsed by our host. */
+export async function sendTextToPane(
+  tmux: string,
+  session: string,
+  windowIndex: number,
+  paneIndex: number,
+  command: string,
+): Promise<void> {
+  if (!Number.isInteger(windowIndex) || windowIndex < 0
+    || !Number.isInteger(paneIndex) || paneIndex < 0) {
+    throw new Error('Invalid tmux pane coordinates');
+  }
+  const target = `=${session}:${windowIndex}.${paneIndex}`;
+  await execFileP(tmux, ['send-keys', '-t', target, '-l', command]);
+  await execFileP(tmux, ['send-keys', '-t', target, 'Enter']);
+}
+
 export function buildAttachOrCreateArgs(name: string, cwd: string): string[] {
   ensureConf();
   return ['-f', CONF_PATH, 'new-session', '-A', '-s', name, '-c', cwd];
