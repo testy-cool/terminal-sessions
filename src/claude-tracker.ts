@@ -11,6 +11,7 @@ import { readGrokActiveSessions } from './agents/grok/provider';
 import type { SessionIndex } from './session-manager';
 import type { AgentId, AgentProvider } from './agents/types';
 import type { AgentRegistry } from './agents/registry';
+import type { PaneAgentRef } from './types';
 
 import { notify, macosAlert, armToastAction } from './notifications';
 import { getConfig } from './config';
@@ -62,6 +63,14 @@ export interface ClaudeSnapshot {
    *  resumed after the wait (new assistant/user activity newer than this) and
    *  clear the stuck waiting state. Cleared on Stop/UserPromptSubmit. */
   waitingSince?: Date;
+}
+
+/** One independently tracked AI agent running in a tmux pane. */
+export interface AgentPaneSnapshot {
+  tmuxPane?: string;
+  windowIndex: number;
+  paneIndex: number;
+  snapshot: ClaudeSnapshot;
 }
 
 interface ClaudeEvent {
@@ -154,6 +163,9 @@ const GROK_POLL_MS = 5_000;
 export class ClaudeTracker {
   private map = new Map<string, ClaudeMapping>();        // tmuxSession → mapping
   private snapshots = new Map<string, ClaudeSnapshot>(); // tmuxSession → snapshot
+  // Split tmux sessions need one independent state machine per pane. The
+  // session-level map above remains as the legacy/summary view used elsewhere.
+  private paneSnapshots = new Map<string, ClaudeSnapshot>();
   private lastNotifyPerWs = new Map<string, number>();
   private lastWaitingNotifyPerSession = new Map<string, number>();
   private logOffsets = new Map<string, number>();   // logPath → byte offset
@@ -270,6 +282,77 @@ export class ClaudeTracker {
     return this.map.get(tmuxSession)?.agent;
   }
 
+  private paneKey(tmuxSession: string, windowIndex: number, paneIndex: number): string {
+    return `${tmuxSession}::${windowIndex}.${paneIndex}`;
+  }
+
+  private eventPaneKey(e: ClaudeEvent): string | undefined {
+    if (!Number.isInteger(e.windowIndex) || (e.windowIndex as number) < 0
+      || !Number.isInteger(e.paneIndex) || (e.paneIndex as number) < 0) return undefined;
+    return this.paneKey(e.tmuxSession, e.windowIndex as number, e.paneIndex as number);
+  }
+
+  private storeEventSnapshot(e: ClaudeEvent, snap: ClaudeSnapshot): void {
+    const key = this.eventPaneKey(e);
+    if (key) this.paneSnapshots.set(key, snap);
+    // Keep the most recently active pane as the compact session-row summary and
+    // for old command paths that still intentionally operate on one session.
+    this.snapshots.set(e.tmuxSession, snap);
+  }
+
+  /** Every exact agent pane known for a tmux session, sorted by coordinates.
+   *  Index-backed synthesis makes both rows appear immediately after reload;
+   *  fresh hook events then supply independent working/tool/waiting state. */
+  getPaneSnapshots(tmuxSession: string): AgentPaneSnapshot[] {
+    if (!this.index) return [];
+    const parsed = parseSessionName(tmuxSession, getConfig().sessionPrefix);
+    if (!parsed) return [];
+    return this.index.getPaneAgents(parsed.hash, tmuxSession)
+      .map(ref => ({
+        tmuxPane: ref.tmuxPane,
+        windowIndex: ref.windowIndex,
+        paneIndex: ref.paneIndex,
+        snapshot: this.snapshotForPaneRef(tmuxSession, ref),
+      }))
+      .sort((a, b) => a.windowIndex - b.windowIndex || a.paneIndex - b.paneIndex);
+  }
+
+  private snapshotForPaneRef(tmuxSession: string, ref: PaneAgentRef): ClaudeSnapshot {
+    const paneRaw = this.paneSnapshots.get(this.paneKey(tmuxSession, ref.windowIndex, ref.paneIndex));
+    const summaryRaw = this.snapshots.get(tmuxSession);
+    const matchingSummary = summaryRaw?.sessionId === ref.id ? summaryRaw : undefined;
+    const snap: ClaudeSnapshot = {
+      ...(paneRaw ?? matchingSummary ?? { state: 'idle' as const }),
+      agent: ref.agent,
+      sessionId: ref.id,
+      transcriptPath: ref.transcriptPath,
+    };
+
+    if (ref.transcriptPath) {
+      const provider = this.registry.providerForAgent(ref.agent);
+      this.transcript.start(ref.id, ref.transcriptPath, provider);
+    }
+    const t = this.transcript.getSnapshot(ref.id);
+    if (t) {
+      snap.transcriptPath = t.path;
+      snap.subagents = t.subagents;
+      snap.model = t.model;
+      snap.lastUserMessage = t.lastUserMessage;
+      snap.lastAssistantMessage = t.lastAssistantMessage;
+      snap.lastAssistantMessageAt = t.lastAssistantMessageAt;
+      snap.messageCount = t.messageCount;
+      snap.tokens = t.tokens;
+      snap.cost = t.cost;
+      snap.costByModel = t.costByModel;
+      if (t.currentContextLimit > 0 && t.currentContextTokens > 0) {
+        snap.contextTokens = t.currentContextTokens;
+        snap.contextLimit = t.currentContextLimit;
+        snap.contextPct = t.currentContextTokens / t.currentContextLimit;
+      }
+    }
+    return snap;
+  }
+
   /**
    * Forget all live tracker state for a tmux session: drops the map entry,
    * the snapshot, and any pending waiting-notify cooldown. Called from cmdStop
@@ -282,6 +365,9 @@ export class ClaudeTracker {
     const mapped = this.map.get(tmuxSession);
     this.map.delete(tmuxSession);
     this.snapshots.delete(tmuxSession);
+    for (const key of this.paneSnapshots.keys()) {
+      if (key.startsWith(`${tmuxSession}::`)) this.paneSnapshots.delete(key);
+    }
     this.lastWaitingNotifyPerSession.delete(tmuxSession);
     this.flagCapTried.delete(tmuxSession);
     // Stop tailing the transcript so a killed session stops doing 3s stat/parse
@@ -817,7 +903,9 @@ export class ClaudeTracker {
     if (e.agentId) return false;
 
     const tsMs = (e.ts || Math.floor(Date.now() / 1000)) * 1000;
-    const snap = this.snapshots.get(e.tmuxSession) ?? ({ state: 'none' } as ClaudeSnapshot);
+    const eventPaneKey = this.eventPaneKey(e);
+    const snap = (eventPaneKey ? this.paneSnapshots.get(eventPaneKey) : this.snapshots.get(e.tmuxSession))
+      ?? ({ state: 'none' } as ClaudeSnapshot);
     // Resolve which AI CLI this event came from. Legacy claude-events.log lines
     // have no `agent` field → providerForAgent defaults to Claude.
     const provider = this.registry.providerForAgent(e.agent);
@@ -841,13 +929,22 @@ export class ClaudeTracker {
     // Trust it only for the state reset, and only when it matches (or there is
     // no record of) the conversation this tmux already tracks.
     if (e.event === 'SessionEnd') {
-      const owner = this.map.get(e.tmuxSession);
-      if (e.sessionId && owner && owner.sessionId !== e.sessionId) return false;
+      const paneOwner = eventPaneKey && this.index
+        ? (() => {
+            const parsed = parseSessionName(e.tmuxSession, getConfig().sessionPrefix);
+            if (!parsed) return undefined;
+            return this.index!.getPaneAgents(parsed.hash, e.tmuxSession).find(ref =>
+              ref.windowIndex === e.windowIndex && ref.paneIndex === e.paneIndex,
+            );
+          })()
+        : undefined;
+      const ownerId = paneOwner?.id ?? (!eventPaneKey ? this.map.get(e.tmuxSession)?.sessionId : undefined);
+      if (e.sessionId && ownerId && ownerId !== e.sessionId) return false;
       snap.state = 'none';
       snap.toolName = undefined;
       snap.toolInput = undefined;
       snap.toolSince = undefined;
-      this.snapshots.set(e.tmuxSession, snap);
+      this.storeEventSnapshot(e, snap);
       return true;
     }
 
@@ -936,7 +1033,7 @@ export class ClaudeTracker {
           snap.contextPct = used / size;
         }
       }
-      this.snapshots.set(e.tmuxSession, snap);
+      this.storeEventSnapshot(e, snap);
       return true;
     }
 
@@ -1002,7 +1099,7 @@ export class ClaudeTracker {
     // session via flagCapTried; fire-and-forget so we never block event handling.
     if (e.sessionId) void this.captureLaunchFlags(e.tmuxSession, agent);
 
-    this.snapshots.set(e.tmuxSession, snap);
+    this.storeEventSnapshot(e, snap);
     return true;
   }
 

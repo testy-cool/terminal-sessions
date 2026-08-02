@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { SessionInfo } from '../types';
 import { humanAge } from '../util';
-import { ClaudeSnapshot } from '../claude-tracker';
+import { AgentPaneSnapshot, ClaudeSnapshot } from '../claude-tracker';
 import { SubagentSnapshot } from '../claude-transcript';
 import { STOPPED_URI_SCHEME, BRANCH_URI_SCHEME } from '../config';
 
@@ -219,10 +219,24 @@ function agentLabel(agent: ClaudeSnapshot['agent']): string {
   }
 }
 
+function agentDisplayName(agent: ClaudeSnapshot['agent']): string {
+  return agentLabel(agent) || 'Claude';
+}
+
+function multiAgentDescription(panes: AgentPaneSnapshot[]): string {
+  const waiting = panes.filter(p => p.snapshot.state === 'waiting').length;
+  const working = panes.filter(p => p.snapshot.state === 'working' || p.snapshot.state === 'tool').length;
+  const prefix = `${panes.length} agents`;
+  if (waiting > 0) return `${prefix} · ${waiting} waiting`;
+  if (working > 0) return `${prefix} · ${working} working`;
+  return `${prefix} · idle`;
+}
+
 export class SessionTreeItem extends vscode.TreeItem {
   constructor(
     public readonly session: SessionInfo,
     public readonly claude: ClaudeSnapshot | undefined,
+    public readonly paneAgents: AgentPaneSnapshot[],
     public readonly detailsMode: 'auto' | 'always' | 'collapsed' | 'off',
     public readonly contextPctAlert: number,
     // True when this row renders inside a fork cluster: the cluster header already
@@ -234,9 +248,14 @@ export class SessionTreeItem extends vscode.TreeItem {
       claude !== undefined && claude.state !== 'none';
     const hasAnyClaudeData =
       hasActiveClaude || (claude !== undefined && (claude.model || claude.messageCount));
+    const hasMultiplePaneAgents = paneAgents.length > 1;
     let collapsible = vscode.TreeItemCollapsibleState.None;
     let expansionSalt = '';
-    if (hasAnyClaudeData && detailsMode !== 'off') {
+    if (hasMultiplePaneAgents) {
+      // Agent pane rows are identities, not optional verbose details.
+      collapsible = vscode.TreeItemCollapsibleState.Expanded;
+      expansionSalt = `:p${paneAgents.length}`;
+    } else if (hasAnyClaudeData && detailsMode !== 'off') {
       const shouldExpand = detailsMode === 'always'
         ? true
         : detailsMode === 'collapsed'
@@ -355,9 +374,11 @@ export class SessionTreeItem extends vscode.TreeItem {
       ? (aLabel ? `${aLabel} · ${claudeDesc}` : claudeDesc)
       : undefined;
     const ageHint = humanAge(session.lastAttached);
-    this.description = stateDesc
-      ? `${stateDesc}${mutedHint}${lockHint}${yoloHint}`
-      : `${ageHint}${mutedHint}${lockHint}${yoloHint}`;
+    this.description = hasMultiplePaneAgents
+      ? `${multiAgentDescription(paneAgents)}${mutedHint}${lockHint}${yoloHint}`
+      : stateDesc
+        ? `${stateDesc}${mutedHint}${lockHint}${yoloHint}`
+        : `${ageHint}${mutedHint}${lockHint}${yoloHint}`;
 
     const customized = Boolean(session.icon || session.color || session.label);
     const claudeIcon = claude ? STATE_ICONS[claude.state] : '';
@@ -445,6 +466,14 @@ export class SessionTreeItem extends vscode.TreeItem {
       if (claude.lastAssistantMessage) parts.push(`**${aLabel || 'Claude'}:** ${claude.lastAssistantMessage}`);
       if (claude.toolInput) parts.push(`**Tool input:** \`${claude.toolInput}\``);
     }
+    if (hasMultiplePaneAgents) {
+      parts.push(
+        'Agents:',
+        ...paneAgents.map(p =>
+          `- ${agentDisplayName(p.snapshot.agent)} in pane \`${p.windowIndex}.${p.paneIndex}\``,
+        ),
+      );
+    }
     this.tooltip = new vscode.MarkdownString(parts.join('\n\n'));
 
     this.command = {
@@ -452,6 +481,54 @@ export class SessionTreeItem extends vscode.TreeItem {
       title: 'Attach',
       arguments: [this],
     };
+  }
+}
+
+/** One visible AI-agent row inside a split tmux session. */
+export class AgentPaneTreeItem extends vscode.TreeItem {
+  constructor(
+    public readonly parentSession: SessionInfo,
+    public readonly pane: AgentPaneSnapshot,
+    detailsMode: 'auto' | 'always' | 'collapsed' | 'off',
+  ) {
+    const snap = pane.snapshot;
+    const hasDetails = Boolean(
+      snap.lastUserMessage || snap.lastAssistantMessage || snap.model
+      || snap.messageCount || snap.contextPct || snap.subagents?.length,
+    );
+    const active = snap.state === 'working' || snap.state === 'tool' || snap.state === 'waiting';
+    const collapsible = detailsMode !== 'off' && hasDetails
+      ? (detailsMode === 'always' || (detailsMode === 'auto' && active)
+          ? vscode.TreeItemCollapsibleState.Expanded
+          : vscode.TreeItemCollapsibleState.Collapsed)
+      : vscode.TreeItemCollapsibleState.None;
+    super(`${agentDisplayName(snap.agent)} · pane ${pane.windowIndex}.${pane.paneIndex}`, collapsible);
+    this.id = `agent-pane:${parentSession.name}:${pane.windowIndex}.${pane.paneIndex}`;
+    this.contextValue = 'agentPane';
+    this.description = claudeStateDescription(snap);
+
+    const iconId = STATE_ICONS[snap.state] || 'terminal';
+    let colorId: string | undefined;
+    switch (snap.state) {
+      case 'waiting': colorId = 'terminalSessions.waitingIcon'; break;
+      case 'working': colorId = 'terminalSessions.workingIcon'; break;
+      case 'tool': colorId = 'terminalSessions.toolIcon'; break;
+      case 'idle': colorId = 'terminalSessions.idleIcon'; break;
+      case 'none': colorId = undefined; break;
+    }
+    this.iconPath = new vscode.ThemeIcon(
+      iconId,
+      colorId ? new vscode.ThemeColor(colorId) : undefined,
+    );
+
+    const parts = [
+      `**${agentDisplayName(snap.agent)}**`,
+      `Pane: \`${pane.windowIndex}.${pane.paneIndex}\``,
+      `State: ${claudeStateDescription(snap) || snap.state}`,
+    ];
+    if (snap.sessionId) parts.push(`Conversation ID: \`${snap.sessionId}\``);
+    if (snap.model) parts.push(`Model: \`${snap.model}\``);
+    this.tooltip = new vscode.MarkdownString(parts.join('\n\n'));
   }
 }
 
@@ -611,7 +688,11 @@ export function buildClaudeDetails(snap: ClaudeSnapshot, contextPctAlert: number
     items.push(new ClaudeDetailItem(`"${snap.lastUserMessage}"`, undefined, 'comment'));
   }
   if (snap.lastAssistantMessage) {
-    items.push(new ClaudeDetailItem(`Claude: ${snap.lastAssistantMessage}`, undefined, 'hubot'));
+    items.push(new ClaudeDetailItem(
+      `${agentDisplayName(snap.agent)}: ${snap.lastAssistantMessage}`,
+      undefined,
+      'hubot',
+    ));
   }
   if (snap.state === 'tool' && snap.toolName) {
     const preview = snap.toolInput ? `"${snap.toolInput}"` : '';
@@ -654,4 +735,3 @@ function formatTokens(n: number): string {
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
   return String(n);
 }
-

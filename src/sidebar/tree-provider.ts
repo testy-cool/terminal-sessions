@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { SessionIndex, enrichSessions, groupByWorkspace } from '../session-manager';
 import * as tmux from '../tmux';
 import { getConfig, setSortMode, VIEW_ID, SidebarSortMode, STOPPED_URI_SCHEME, BRANCH_URI_SCHEME } from '../config';
-import { WorkspaceTreeItem, GroupTreeItem, BranchClusterItem, SessionTreeItem, SubagentTreeItem, SubagentsFolderItem, buildClaudeDetails } from './items';
+import { WorkspaceTreeItem, GroupTreeItem, BranchClusterItem, SessionTreeItem, AgentPaneTreeItem, SubagentTreeItem, SubagentsFolderItem, buildClaudeDetails } from './items';
 import { SessionInfo } from '../types';
 import { ClaudeTracker } from '../claude-tracker';
 
@@ -148,6 +148,9 @@ class SessionsTreeProvider
    *  when the session is ungrouped (or its group is stale), matching how the
    *  tree renders it. */
   getParent(el: vscode.TreeItem): vscode.TreeItem | undefined {
+    if (el instanceof AgentPaneTreeItem) {
+      return this.lastSessionItems.get(el.parentSession.name);
+    }
     if (el instanceof SessionTreeItem) {
       // A clustered session's immediate parent is its fork cluster (present only
       // when the cluster actually rendered, i.e. ≥2 members shared this container).
@@ -242,7 +245,12 @@ class SessionsTreeProvider
     inCluster = false,
   ): SessionTreeItem {
     const item = new SessionTreeItem(
-      s, this.claude.getSnapshot(s.name), cfg.claudeSidebarDetails, cfg.contextWarnPct, inCluster,
+      s,
+      this.claude.getSnapshot(s.name),
+      this.claude.getPaneSnapshots(s.name),
+      cfg.claudeSidebarDetails,
+      cfg.contextWarnPct,
+      inCluster,
     );
     this.lastSessionItems.set(s.name, item);
     return item;
@@ -494,6 +502,11 @@ class SessionsTreeProvider
       return el.members.map(s => this.makeSessionItem(s, cfg, true));
     }
     if (el instanceof SessionTreeItem) {
+      if (el.paneAgents.length > 1) {
+        return el.paneAgents.map(pane =>
+          new AgentPaneTreeItem(el.session, pane, cfg.claudeSidebarDetails),
+        );
+      }
       const snap = el.claude;
       if (!snap) return [];
       const children: vscode.TreeItem[] = buildClaudeDetails(snap, cfg.contextWarnPct);
@@ -508,6 +521,24 @@ class SessionsTreeProvider
       if (top.length > 0) {
         children.push(new SubagentsFolderItem(
           el.session,
+          snap.transcriptPath,
+          top,
+          subs,
+        ));
+      }
+      return children;
+    }
+    if (el instanceof AgentPaneTreeItem) {
+      const snap = el.pane.snapshot;
+      const children: vscode.TreeItem[] = buildClaudeDetails(snap, cfg.contextWarnPct);
+      const subs = snap.subagents || [];
+      const showCompleted = cfg.showCompletedSubagents;
+      const top = subs.filter((s) =>
+        !s.parentId && (showCompleted || s.state !== 'done'),
+      );
+      if (top.length > 0) {
+        children.push(new SubagentsFolderItem(
+          el.parentSession,
           snap.transcriptPath,
           top,
           subs,
