@@ -354,7 +354,7 @@ async function cmdViewConversation(
   index: SessionIndex,
   registry: AgentRegistry,
   claudeTracker: ClaudeTracker,
-  arg?: SessionTreeItem | { transcriptPath: string; title?: string },
+  arg?: SessionTreeItem | { transcriptPath?: string; title?: string },
 ): Promise<void> {
   let transcriptPath: string | undefined;
   let title: string | undefined;

@@ -486,6 +486,9 @@ export class SessionTreeItem extends vscode.TreeItem {
 
 /** One visible AI-agent row inside a split tmux session. */
 export class AgentPaneTreeItem extends vscode.TreeItem {
+  public readonly transcriptPath: string | undefined;
+  public readonly title: string;
+
   constructor(
     public readonly parentSession: SessionInfo,
     public readonly pane: AgentPaneSnapshot,
@@ -502,7 +505,13 @@ export class AgentPaneTreeItem extends vscode.TreeItem {
           ? vscode.TreeItemCollapsibleState.Expanded
           : vscode.TreeItemCollapsibleState.Collapsed)
       : vscode.TreeItemCollapsibleState.None;
-    super(`${agentDisplayName(snap.agent)} · pane ${pane.windowIndex}.${pane.paneIndex}`, collapsible);
+    const paneLabel = `${agentDisplayName(snap.agent)} · pane ${pane.windowIndex}.${pane.paneIndex}`;
+    super(paneLabel, collapsible);
+    // `View Conversation` accepts any target exposing transcriptPath + title.
+    // Keep these on the pane row itself so a tree-menu invocation opens this
+    // exact pane rather than resolving the parent session's latest agent.
+    this.transcriptPath = snap.transcriptPath;
+    this.title = paneLabel;
     this.id = `agent-pane:${parentSession.name}:${pane.windowIndex}.${pane.paneIndex}`;
     this.contextValue = 'agentPane';
     this.description = claudeStateDescription(snap);
