@@ -282,11 +282,22 @@ export class ClaudeTracker {
     return this.map.get(tmuxSession)?.agent;
   }
 
-  private paneKey(tmuxSession: string, windowIndex: number, paneIndex: number): string {
-    return `${tmuxSession}::${windowIndex}.${paneIndex}`;
+  private paneKey(
+    tmuxSession: string,
+    windowIndex: number,
+    paneIndex: number,
+    tmuxPane?: string,
+  ): string {
+    // Pane coordinates are display positions: tmux can renumber them when a
+    // split is inserted before an existing pane. pane_id (%12, etc.) remains
+    // stable for the pane's lifetime, so use it whenever the hook supplied it.
+    return tmuxPane
+      ? `${tmuxSession}::id:${tmuxPane}`
+      : `${tmuxSession}::coord:${windowIndex}.${paneIndex}`;
   }
 
   private eventPaneKey(e: ClaudeEvent): string | undefined {
+    if (e.tmuxPane) return this.paneKey(e.tmuxSession, 0, 0, e.tmuxPane);
     if (!Number.isInteger(e.windowIndex) || (e.windowIndex as number) < 0
       || !Number.isInteger(e.paneIndex) || (e.paneIndex as number) < 0) return undefined;
     return this.paneKey(e.tmuxSession, e.windowIndex as number, e.paneIndex as number);
@@ -318,7 +329,9 @@ export class ClaudeTracker {
   }
 
   private snapshotForPaneRef(tmuxSession: string, ref: PaneAgentRef): ClaudeSnapshot {
-    const paneRaw = this.paneSnapshots.get(this.paneKey(tmuxSession, ref.windowIndex, ref.paneIndex));
+    const paneRaw = this.paneSnapshots.get(
+      this.paneKey(tmuxSession, ref.windowIndex, ref.paneIndex, ref.tmuxPane),
+    );
     const summaryRaw = this.snapshots.get(tmuxSession);
     const matchingSummary = summaryRaw?.sessionId === ref.id ? summaryRaw : undefined;
     const snap: ClaudeSnapshot = {

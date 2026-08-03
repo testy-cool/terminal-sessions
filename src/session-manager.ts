@@ -216,12 +216,16 @@ export class SessionIndex {
     if (!ws || !session) return;
 
     const current = session.paneAgents ?? [];
-    const previous = current.find(p =>
-      p.windowIndex === ref.windowIndex && p.paneIndex === ref.paneIndex,
-    );
+    const previous = ref.tmuxPane
+      ? current.find(p => p.tmuxPane === ref.tmuxPane)
+      : current.find(p =>
+          p.windowIndex === ref.windowIndex && p.paneIndex === ref.paneIndex,
+        );
     if (previous
       && previous.agent === ref.agent
       && previous.id === ref.id
+      && previous.windowIndex === ref.windowIndex
+      && previous.paneIndex === ref.paneIndex
       && previous.cwd === ref.cwd
       && previous.transcriptPath === ref.transcriptPath
       && previous.tmuxPane === ref.tmuxPane) return;
@@ -237,7 +241,9 @@ export class SessionIndex {
     }
     session.paneAgents = [
       ...current.filter(p =>
-        !(p.windowIndex === ref.windowIndex && p.paneIndex === ref.paneIndex)
+        !(p.tmuxPane && ref.tmuxPane
+          ? p.tmuxPane === ref.tmuxPane
+          : p.windowIndex === ref.windowIndex && p.paneIndex === ref.paneIndex)
         && !(p.agent === ref.agent && p.id === ref.id),
       ),
       ref,
@@ -247,6 +253,31 @@ export class SessionIndex {
 
   getPaneAgents(hash: string, sessionName: string): PaneAgentRef[] {
     return [...(this.data.workspaces[hash]?.sessions[sessionName]?.paneAgents ?? [])];
+  }
+
+  /** Rebase saved display coordinates from tmux's stable pane ids.
+   *  Inserting a split can move an existing pane from 1.2 to 1.3 without that
+   *  idle agent emitting another hook event. Keep its identity and update only
+   *  the coordinates so the sidebar and Stop flow stay correct immediately. */
+  reconcilePaneRuntime(
+    hash: string,
+    sessionName: string,
+    panes: readonly tmux.PaneRuntime[],
+  ): boolean {
+    this.reloadIfChanged();
+    const session = this.data.workspaces[hash]?.sessions[sessionName];
+    if (!session?.paneAgents?.length) return false;
+    const liveById = new Map(panes.map(pane => [pane.tmuxPane, pane]));
+    let changed = false;
+    session.paneAgents = session.paneAgents.map(ref => {
+      const live = ref.tmuxPane ? liveById.get(ref.tmuxPane) : undefined;
+      if (!live
+        || (ref.windowIndex === live.windowIndex && ref.paneIndex === live.paneIndex)) return ref;
+      changed = true;
+      return { ...ref, windowIndex: live.windowIndex, paneIndex: live.paneIndex };
+    }).sort((a, b) => a.windowIndex - b.windowIndex || a.paneIndex - b.paneIndex);
+    if (changed) this.save();
+    return changed;
   }
 
   /** Freeze the exact active-pane bindings alongside a freshly saved topology. */

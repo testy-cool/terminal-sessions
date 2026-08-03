@@ -5,6 +5,7 @@ import { getConfig, setSortMode, VIEW_ID, SidebarSortMode, STOPPED_URI_SCHEME, B
 import { WorkspaceTreeItem, GroupTreeItem, BranchClusterItem, SessionTreeItem, AgentPaneTreeItem, SubagentTreeItem, SubagentsFolderItem, buildClaudeDetails } from './items';
 import { SessionInfo } from '../types';
 import { ClaudeTracker } from '../claude-tracker';
+import { parseSessionName } from '../workspace-id';
 
 const DRAG_MIME = 'application/vnd.code.tree.terminalsessions';
 
@@ -90,6 +91,11 @@ class SessionsTreeProvider
   // equality, not just a fresh item with the same contents).
   private lastWorkspaceItems = new Map<string, WorkspaceTreeItem>();
   private lastSessionItems = new Map<string, SessionTreeItem>();
+  private lastAgentPaneItems = new Map<string, AgentPaneTreeItem>();
+  // Durable pane-agent bindings stay in index.json for Stop/Start. For running
+  // sessions, keep the most recently observed tmux topology separately so a
+  // closed pane disappears from the tree without destroying its history.
+  private livePaneKeys = new Map<string, Set<string>>();
   // Group/master items by `${workspaceHash}::${groupId}`, so getParent() can
   // return the actual container instances that sit between a session and its
   // workspace — the chain treeView.reveal() must expand.
@@ -190,6 +196,29 @@ class SessionsTreeProvider
     return this.lastSessionItems.get(name);
   }
 
+  getLastAgentPaneItem(sessionName: string, tmuxPane: string): AgentPaneTreeItem | undefined {
+    return this.lastAgentPaneItems.get(`${sessionName}::${tmuxPane}`);
+  }
+
+  syncLivePanes(sessionName: string, panes: readonly tmux.PaneRuntime[]): boolean {
+    const parsed = parseSessionName(sessionName, getConfig().sessionPrefix);
+    const coordinatesChanged = parsed
+      ? this.index.reconcilePaneRuntime(parsed.hash, sessionName, panes)
+      : false;
+    const next = new Set<string>();
+    for (const pane of panes) {
+      if (pane.tmuxPane) next.add(`id:${pane.tmuxPane}`);
+      next.add(`coord:${pane.windowIndex}.${pane.paneIndex}`);
+    }
+    const previous = this.livePaneKeys.get(sessionName);
+    if (!coordinatesChanged
+      && previous?.size === next.size
+      && [...next].every(key => previous.has(key))) return false;
+    this.livePaneKeys.set(sessionName, next);
+    this.refresh();
+    return true;
+  }
+
   /** Record a container's open/closed state from the tree view's
    *  expand/collapse events (see registerSidebar). */
   noteExpanded(el: vscode.TreeItem, expanded: boolean): void {
@@ -245,10 +274,17 @@ class SessionsTreeProvider
     cfg: ReturnType<typeof getConfig>,
     inCluster = false,
   ): SessionTreeItem {
+    let paneAgents = this.claude.getPaneSnapshots(s.name);
+    const live = s.stopped ? undefined : this.livePaneKeys.get(s.name);
+    if (live) {
+      paneAgents = paneAgents.filter(pane => pane.tmuxPane
+        ? live.has(`id:${pane.tmuxPane}`)
+        : live.has(`coord:${pane.windowIndex}.${pane.paneIndex}`));
+    }
     const item = new SessionTreeItem(
       s,
       this.claude.getSnapshot(s.name),
-      this.claude.getPaneSnapshots(s.name),
+      paneAgents,
       cfg.claudeSidebarDetails,
       cfg.contextWarnPct,
       inCluster,
@@ -432,6 +468,7 @@ class SessionsTreeProvider
       if (filtered.length === 0) {
         this.lastWorkspaceItems.clear();
         this.lastSessionItems.clear();
+        this.lastAgentPaneItems.clear();
         this.lastGroupItems.clear();
         this.lastClusterItems.clear();
         if (sessions.length > 0) {
@@ -459,6 +496,7 @@ class SessionsTreeProvider
       // collapsed group — exactly the case reveal exists for).
       this.lastGroupItems.clear();
       this.lastSessionItems.clear();
+      this.lastAgentPaneItems.clear();
       this.lastClusterItems.clear();
       for (const [hash, group] of grouped) {
         const ordered = sortSessions(group, cfg.sidebarSortMode);
@@ -504,9 +542,13 @@ class SessionsTreeProvider
     }
     if (el instanceof SessionTreeItem) {
       if (el.paneAgents.length > 1) {
-        return el.paneAgents.map(pane =>
-          new AgentPaneTreeItem(el.session, pane, cfg.claudeSidebarDetails),
-        );
+        return el.paneAgents.map(pane => {
+          const item = new AgentPaneTreeItem(el.session, pane, cfg.claudeSidebarDetails);
+          if (pane.tmuxPane) {
+            this.lastAgentPaneItems.set(`${el.session.name}::${pane.tmuxPane}`, item);
+          }
+          return item;
+        });
       }
       const snap = el.claude;
       if (!snap) return [];
@@ -911,7 +953,31 @@ export function registerSidebar(
 
 export function refreshSidebar(): void { provider?.refresh(); }
 
+/** Reconcile one running session's durable pane bindings with live tmux panes. */
+export function syncLivePanesInSidebar(
+  sessionName: string,
+  panes: readonly tmux.PaneRuntime[],
+): boolean {
+  return provider?.syncLivePanes(sessionName, panes) ?? false;
+}
+
 let treeViewRef: vscode.TreeView<vscode.TreeItem> | undefined;
+
+/** Select the rendered agent row for one exact tmux pane without stealing focus. */
+export async function revealAgentPaneInSidebar(
+  sessionName: string,
+  tmuxPane: string,
+): Promise<boolean> {
+  if (!provider || !treeViewRef) return false;
+  const item = provider.getLastAgentPaneItem(sessionName, tmuxPane);
+  if (!item) return false;
+  try {
+    await treeViewRef.reveal(item, { select: true, focus: false, expand: false });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** Select and scroll to a session in the sidebar by tmux session name.
  *  `focus` true also moves keyboard focus to the tree (for the explicit

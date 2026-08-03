@@ -514,7 +514,9 @@ export class AgentPaneTreeItem extends vscode.TreeItem {
     // exact pane rather than resolving the parent session's latest agent.
     this.transcriptPath = snap.transcriptPath;
     this.title = paneLabel;
-    this.id = `agent-pane:${parentSession.name}:${pane.windowIndex}.${pane.paneIndex}`;
+    // Keep tree identity stable when a neighboring split makes tmux renumber
+    // this pane's display coordinate.
+    this.id = `agent-pane:${parentSession.name}:${pane.tmuxPane || `${pane.windowIndex}.${pane.paneIndex}`}`;
     this.contextValue = 'agentPane';
     this.description = claudeStateDescription(snap);
 

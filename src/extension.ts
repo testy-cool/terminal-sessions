@@ -2,7 +2,13 @@ import * as vscode from 'vscode';
 import { SessionIndex } from './session-manager';
 import { registerPersistentProfile } from './profile-provider';
 import { registerCommands, syncActiveTerminalLockedContext } from './commands';
-import { registerSidebar, refreshSidebar, revealSessionInSidebar } from './sidebar/tree-provider';
+import {
+  registerSidebar,
+  refreshSidebar,
+  revealAgentPaneInSidebar,
+  revealSessionInSidebar,
+  syncLivePanesInSidebar,
+} from './sidebar/tree-provider';
 import { StatusBar } from './status-bar';
 import { maybePromptResume } from './toast';
 import { TerminalTracker } from './terminal-tracker';
@@ -51,6 +57,70 @@ export async function activate(ctx: vscode.ExtensionContext): Promise<void> {
   // (bypasses the OSC 52 path Cursor mangles). No-op on local hosts.
   registerClipboardBridge(ctx);
   registerSidebar(ctx, index, claudeTracker);
+
+  // VS Code does not emit a terminal-focus event when tmux changes panes inside
+  // one terminal, so cheaply poll only the active managed session's pane id.
+  let paneWatchTerminal = vscode.window.activeTerminal;
+  let paneWatchSession: string | undefined;
+  let lastRevealedPane: string | undefined;
+  let paneWatchGeneration = 0;
+  let paneWatchRunning = false;
+
+  const pollActivePane = async (): Promise<void> => {
+    if (paneWatchRunning) return;
+    const terminal = paneWatchTerminal;
+    const sessionName = paneWatchSession;
+    const generation = paneWatchGeneration;
+    if (!terminal || !sessionName) return;
+
+    paneWatchRunning = true;
+    try {
+      const tmuxPath = await tmuxMod.detectTmuxPath(getConfig().tmuxPath);
+      if (!tmuxPath || generation !== paneWatchGeneration) return;
+      const panes = await tmuxMod.listPaneRuntime(tmuxPath, sessionName);
+      if (generation !== paneWatchGeneration) return;
+      // Rebuild the tree when panes are added/closed. Wait until the next tick
+      // before revealing so VS Code has time to replace stale TreeItem objects.
+      if (syncLivePanesInSidebar(sessionName, panes)) {
+        lastRevealedPane = undefined;
+        return;
+      }
+      if (!getConfig().revealActiveSession) return;
+      const paneId = panes.find(pane => pane.active)?.tmuxPane;
+      if (!paneId || paneId === lastRevealedPane) return;
+      if (await revealAgentPaneInSidebar(sessionName, paneId)) {
+        if (generation === paneWatchGeneration) lastRevealedPane = paneId;
+      } else if (panes.length === 1) {
+        // A one-pane session has no AgentPaneTreeItem child; highlight its
+        // parent session row after the last split closes.
+        await revealSessionInSidebar(sessionName, false, false);
+        if (generation === paneWatchGeneration) lastRevealedPane = paneId;
+      }
+    } catch { /* stale terminal/tmux session — retry best-effort on the next tick */ }
+    finally { paneWatchRunning = false; }
+  };
+
+  const watchTerminal = (terminal: vscode.Terminal | undefined): void => {
+    paneWatchTerminal = terminal;
+    paneWatchSession = undefined;
+    lastRevealedPane = undefined;
+    const generation = ++paneWatchGeneration;
+    if (!terminal) return;
+    void resolveTmuxNameForTerminalLive(terminal, index, getConfig().sessionPrefix)
+      .then(name => {
+        if (generation !== paneWatchGeneration) return;
+        paneWatchSession = name;
+        void pollActivePane();
+      })
+      .catch(() => { /* not a managed terminal, or it disappeared */ });
+  };
+
+  watchTerminal(paneWatchTerminal);
+  const paneWatchTimer = setInterval(() => void pollActivePane(), 750);
+  ctx.subscriptions.push(
+    vscode.window.onDidChangeActiveTerminal(watchTerminal),
+    { dispose: () => clearInterval(paneWatchTimer) },
+  );
 
   // Prompt once to install hooks for the enabled agents (remembers declination).
   void maybePromptInstallClaudeHook(ctx, registry);

@@ -455,6 +455,7 @@ export async function getPaneCommand(tmuxPath: string, sessionName: string): Pro
   }
 }
 
+/** Stable id of the active pane in a session, or undefined if it is unavailable. */
 export function isShellCommand(cmd: string): boolean {
   return /^(zsh|bash|sh|fish|nu|xonsh|tcsh|ksh|dash)$/i.test(cmd);
 }
@@ -581,6 +582,7 @@ export interface PaneRuntime {
   windowIndex: number;
   paneIndex: number;
   tmuxPane: string;
+  active: boolean;
   currentCommand: string;
 }
 
@@ -588,17 +590,23 @@ export interface PaneRuntime {
 export async function listPaneRuntime(tmux: string, session: string): Promise<PaneRuntime[]> {
   const { stdout } = await execFileP(tmux, [
     'list-panes', '-t', `=${session}`, '-s', '-F',
-    '#{window_index}\t#{pane_index}\t#{pane_id}\t#{pane_current_command}',
+    '#{window_index}\t#{pane_index}\t#{pane_id}\t#{pane_active}\t#{pane_current_command}',
   ]);
   const rows: PaneRuntime[] = [];
   for (const line of stdout.split('\n')) {
     if (!line) continue;
-    const [windowRaw, paneRaw, tmuxPane, ...commandParts] = line.split('\t');
+    const [windowRaw, paneRaw, tmuxPane, activeRaw, ...commandParts] = line.split('\t');
     const windowIndex = Number(windowRaw);
     const paneIndex = Number(paneRaw);
     if (!Number.isInteger(windowIndex) || windowIndex < 0
       || !Number.isInteger(paneIndex) || paneIndex < 0) continue;
-    rows.push({ windowIndex, paneIndex, tmuxPane, currentCommand: commandParts.join('\t').trim() });
+    rows.push({
+      windowIndex,
+      paneIndex,
+      tmuxPane,
+      active: activeRaw === '1',
+      currentCommand: commandParts.join('\t').trim(),
+    });
   }
   return rows;
 }

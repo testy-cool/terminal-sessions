@@ -1317,11 +1317,15 @@ async function cmdStop(
     const seenConversations = new Set<string>();
     for (const pane of panes) {
       if (tmux.isShellCommand(pane.currentCommand)) continue;
-      const ref = known.find(candidate =>
-        candidate.windowIndex === pane.windowIndex
-        && candidate.paneIndex === pane.paneIndex
-        && (!candidate.tmuxPane || candidate.tmuxPane === pane.tmuxPane),
-      );
+      // pane_id is stable when inserting/removing neighboring splits; pane
+      // coordinates are not. Fall back to coordinates only for legacy refs
+      // recorded before pane ids were captured.
+      const ref = known.find(candidate => candidate.tmuxPane === pane.tmuxPane)
+        ?? known.find(candidate =>
+          !candidate.tmuxPane
+          && candidate.windowIndex === pane.windowIndex
+          && candidate.paneIndex === pane.paneIndex,
+        );
       if (!ref) {
         throw new Error(
           `pane ${pane.windowIndex}.${pane.paneIndex} is running ${pane.currentCommand || 'a process'}, `
@@ -1337,7 +1341,12 @@ async function cmdStop(
         throw new Error(`the same ${ref.agent} conversation is assigned to more than one pane`);
       }
       seenConversations.add(identity);
-      activePaneAgents.push({ ...ref, tmuxPane: pane.tmuxPane });
+      activePaneAgents.push({
+        ...ref,
+        windowIndex: pane.windowIndex,
+        paneIndex: pane.paneIndex,
+        tmuxPane: pane.tmuxPane,
+      });
     }
 
     await saveTopology(name, tmuxPath, cfg.sessionPrefix);
