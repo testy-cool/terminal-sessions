@@ -120,6 +120,7 @@ class SessionsTreeProvider
   constructor(
     private index: SessionIndex,
     private claude: ClaudeTracker,
+    private extensionUri: vscode.Uri,
   ) {}
 
   refresh(): void {
@@ -509,7 +510,11 @@ class SessionsTreeProvider
       }
       const snap = el.claude;
       if (!snap) return [];
-      const children: vscode.TreeItem[] = buildClaudeDetails(snap, cfg.contextWarnPct);
+      const children: vscode.TreeItem[] = buildClaudeDetails(
+        snap,
+        cfg.contextWarnPct,
+        this.extensionUri,
+      );
       // Wrap subagents under a single collapsible folder so sessions with
       // many spawned agents stay tidy. Folder is rendered only when at least
       // one subagent survives the `showCompletedSubagents` filter.
@@ -530,7 +535,11 @@ class SessionsTreeProvider
     }
     if (el instanceof AgentPaneTreeItem) {
       const snap = el.pane.snapshot;
-      const children: vscode.TreeItem[] = buildClaudeDetails(snap, cfg.contextWarnPct);
+      const children: vscode.TreeItem[] = buildClaudeDetails(
+        snap,
+        cfg.contextWarnPct,
+        this.extensionUri,
+      );
       const subs = snap.subagents || [];
       const showCompleted = cfg.showCompletedSubagents;
       const top = subs.filter((s) =>
@@ -824,7 +833,7 @@ export function registerSidebar(
   index: SessionIndex,
   claude: ClaudeTracker,
 ): void {
-  provider = new SessionsTreeProvider(index, claude);
+  provider = new SessionsTreeProvider(index, claude, ctx.extensionUri);
   // Disable the built-in Collapse All — it folds the workspace folders too,
   // which hides every session. We expose a custom "Collapse Sessions" that
   // folds session detail rows (Claude inline detail + Agents folder) and

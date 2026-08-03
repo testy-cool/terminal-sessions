@@ -4,6 +4,8 @@ import { humanAge } from '../util';
 import { AgentPaneSnapshot, ClaudeSnapshot } from '../claude-tracker';
 import { SubagentSnapshot } from '../claude-transcript';
 import { STOPPED_URI_SCHEME, BRANCH_URI_SCHEME } from '../config';
+import { modelDetailIcon } from './model-icons';
+import type { ModelIconPath } from './model-icons';
 
 /**
  * User-defined folder within a workspace.
@@ -542,10 +544,11 @@ export class AgentPaneTreeItem extends vscode.TreeItem {
 }
 
 export class ClaudeDetailItem extends vscode.TreeItem {
-  constructor(label: string, description?: string, iconId?: string) {
+  constructor(label: string, description?: string, icon?: string | ModelIconPath) {
     super(label, vscode.TreeItemCollapsibleState.None);
     if (description) this.description = description;
-    if (iconId) this.iconPath = new vscode.ThemeIcon(iconId);
+    if (typeof icon === 'string') this.iconPath = new vscode.ThemeIcon(icon);
+    else if (icon) this.iconPath = icon;
     this.contextValue = 'claudeDetail';
     this.tooltip = description ? `${label} ${description}` : label;
   }
@@ -691,7 +694,11 @@ function formatElapsedMs(ms: number): string {
   return `${h}h`;
 }
 
-export function buildClaudeDetails(snap: ClaudeSnapshot, contextPctAlert: number): ClaudeDetailItem[] {
+export function buildClaudeDetails(
+  snap: ClaudeSnapshot,
+  contextPctAlert: number,
+  extensionUri?: vscode.Uri,
+): ClaudeDetailItem[] {
   const items: ClaudeDetailItem[] = [];
   if (snap.lastUserMessage) {
     items.push(new ClaudeDetailItem(`"${snap.lastUserMessage}"`, undefined, 'comment'));
@@ -721,7 +728,11 @@ export function buildClaudeDetails(snap: ClaudeSnapshot, contextPctAlert: number
     metaBits.push(`${warn}${pct}% ctx`);
   }
   if (metaBits.length > 0) {
-    items.push(new ClaudeDetailItem(metaBits.join(' · '), undefined, 'info'));
+    items.push(new ClaudeDetailItem(
+      metaBits.join(' · '),
+      undefined,
+      modelDetailIcon(snap.model, extensionUri),
+    ));
   }
   if (snap.lastStopAt && snap.state === 'idle') {
     items.push(new ClaudeDetailItem(
